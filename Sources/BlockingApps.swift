@@ -32,6 +32,37 @@ enum BlockingQuitAttempt: Equatable {
 
 enum BlockingProcessPresence { case original, gone, unknown }
 
+struct BlockingProcessMetadata: Equatable {
+    let pid: Int32
+    let uid: UInt32?
+    let displayName: String
+    let processName: String
+    let bundleID: String?
+    let bundlePath: String?
+}
+
+enum SleepBlockerRoleSnapshot: String, Equatable {
+    case app
+    case background
+    case system
+}
+
+struct SleepBlockerSnapshot: Equatable {
+    let pid: Int32
+    let name: String
+    let processName: String
+    let bundleID: String?
+    let bundlePath: String?
+    let role: SleepBlockerRoleSnapshot
+    let preventsSystemSleep: Bool
+    let preventsDisplaySleep: Bool
+    let reasons: [String]
+    let durationText: String
+    let rawLines: [String]
+    let fallbackSymbol: String
+    let quitTarget: BlockingAppIdentity?
+}
+
 /// The host boundary permits tests to simulate applications and main-queue
 /// delays without querying, terminating or otherwise changing real processes.
 protocol BlockingAppsHost: AnyObject {
@@ -41,11 +72,26 @@ protocol BlockingAppsHost: AnyObject {
     func isConsoleOwner() -> Bool
     func activeAssertions() throws -> [BlockingSleepAssertion]
     func application(pid: Int32) -> BlockingAppIdentity?
+    func processMetadata(pid: Int32) -> BlockingProcessMetadata?
     func presence(of identity: BlockingAppIdentity) -> BlockingProcessPresence
     func normalQuit(_ identity: BlockingAppIdentity, permitted: () -> Bool) -> Bool
     func onMain(deadline: TimeInterval, cancelled: @escaping () -> Bool,
                 action: @escaping (@escaping () -> Bool) -> BlockingQuitAttempt) -> BlockingQuitAttempt
     func waitBriefly(until deadline: TimeInterval)
+}
+
+extension BlockingAppsHost {
+    func processMetadata(pid: Int32) -> BlockingProcessMetadata? {
+        guard let app = application(pid: pid) else { return nil }
+        return BlockingProcessMetadata(
+            pid: pid,
+            uid: app.uid,
+            displayName: app.displayName,
+            processName: (app.executablePath as NSString).lastPathComponent,
+            bundleID: app.bundleID.isEmpty ? nil : app.bundleID,
+            bundlePath: BlockingAppsPolicy.enclosingAppBundlePath(for: app.executablePath)
+        )
+    }
 }
 
 enum BlockingAssertionReader {
@@ -55,6 +101,12 @@ enum BlockingAssertionReader {
         let value = number.int64Value
         guard number.doubleValue == Double(value) else { return nil }
         return value
+    }
+
+    private static func cleanText(_ raw: Any?, limit: Int = 240) -> String {
+        guard let text = raw as? String else { return "" }
+        let filtered = String(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.prefix(limit))
+        return filtered.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The public IOPM API supplies CFNumber PID keys and typed assertion
@@ -76,7 +128,18 @@ enum BlockingAssertionReader {
                 if systemTypes.contains(type) { kind = .system }
                 else if displayTypes.contains(type) { kind = .display }
                 else { continue }
-                assertions.append(BlockingSleepAssertion(pid: Int32(pid), kind: kind))
+                let readable = cleanText(entry[kIOPMAssertionHumanReadableReasonKey as String])
+                let assertionName = cleanText(entry[kIOPMAssertionNameKey as String])
+                let processName = cleanText(entry["Process Name"], limit: 120)
+                let startedAt = entry["AssertStartWhen"] as? Date
+                assertions.append(BlockingSleepAssertion(
+                    pid: Int32(pid),
+                    kind: kind,
+                    type: type,
+                    name: readable.isEmpty ? assertionName : readable,
+                    processName: processName,
+                    startedAt: startedAt
+                ))
             }
         }
         return assertions
@@ -162,12 +225,15 @@ enum BlockingApps {
         }
     }
 
-    static func inventory(deadline: TimeInterval? = nil, cancelled: () -> Bool = { false }) throws -> BlockingAppsInventory {
-        try inventory(host: NativeBlockingAppsHost(), deadline: deadline, cancelled: cancelled)
+    static func inventory(deadline: TimeInterval? = nil, cancelled: () -> Bool = { false },
+                          allowAccessoryApps: Bool = false) throws -> BlockingAppsInventory {
+        try inventory(host: NativeBlockingAppsHost(), deadline: deadline, cancelled: cancelled,
+                      allowAccessoryApps: allowAccessoryApps)
     }
 
     static func inventory(host: BlockingAppsHost, deadline: TimeInterval? = nil,
-                          cancelled: () -> Bool = { false }, matching: [BlockingAppIdentity]? = nil) throws -> BlockingAppsInventory {
+                          cancelled: () -> Bool = { false }, matching: [BlockingAppIdentity]? = nil,
+                          allowAccessoryApps: Bool = false) throws -> BlockingAppsInventory {
         guard host.isConsoleOwner() else { throw BlockingAppsFailure("This account is not the active console / 此账户不是当前控制台用户") }
         if cancelled() || deadline.map({ host.now() >= $0 }) == true {
             return BlockingAppsInventory(assertions: [], applications: [])
@@ -182,7 +248,7 @@ enum BlockingApps {
         }
         return BlockingAppsInventory(assertions: assertions,
             applications: BlockingAppsPolicy.select(assertions: assertions, applications: applications,
-                currentUID: host.currentUID, ownPID: host.ownPID))
+                currentUID: host.currentUID, ownPID: host.ownPID, allowAccessoryApps: allowAccessoryApps))
     }
 
     /// Call on the serialized background coordinator, never the UI thread.
@@ -191,23 +257,27 @@ enum BlockingApps {
     /// caller's serial queue and can claim the coordinator's attempt ledger.
     static func requestQuitBlockingApps(applications: [BlockingAppIdentity]? = nil,
         deadline: TimeInterval, cancelled: @escaping () -> Bool,
-        shouldRequest: ((BlockingAppIdentity) -> Bool)? = nil) -> BlockingAppsResult {
+        shouldRequest: ((BlockingAppIdentity) -> Bool)? = nil,
+        allowAccessoryApps: Bool = false) -> BlockingAppsResult {
         guard !Thread.isMainThread else {
             return BlockingAppsResult(error: "Quit preparation must run off the UI thread / 退出准备需要在后台运行")
         }
         return requestQuitBlockingApps(host: NativeBlockingAppsHost(), applications: applications,
-            deadline: deadline, cancelled: cancelled, shouldRequest: shouldRequest)
+            deadline: deadline, cancelled: cancelled, shouldRequest: shouldRequest,
+            allowAccessoryApps: allowAccessoryApps)
     }
 
     static func requestQuitBlockingApps(host: BlockingAppsHost, applications: [BlockingAppIdentity]? = nil,
         deadline: TimeInterval, cancelled: @escaping () -> Bool,
-        shouldRequest: ((BlockingAppIdentity) -> Bool)? = nil) -> BlockingAppsResult {
+        shouldRequest: ((BlockingAppIdentity) -> Bool)? = nil,
+        allowAccessoryApps: Bool = false) -> BlockingAppsResult {
         var result = BlockingAppsResult()
         guard !cancelled() else { result.cancelled = true; return result }
         guard deadline.isFinite, host.now() < deadline else { result.timedOut = true; return result }
         let selected: [BlockingAppIdentity]
         do {
-            let current = try inventory(host: host, deadline: deadline, cancelled: cancelled, matching: applications)
+            let current = try inventory(host: host, deadline: deadline, cancelled: cancelled,
+                                        matching: applications, allowAccessoryApps: allowAccessoryApps)
             selected = current.applications.filter { current in
                 applications == nil || applications!.contains { BlockingAppsPolicy.sameProcess($0, current) }
             }
@@ -222,7 +292,8 @@ enum BlockingApps {
             do {
                 let assertions = try host.activeAssertions()
                 guard !BlockingAppsPolicy.select(assertions: assertions, applications: [current],
-                    currentUID: host.currentUID, ownPID: host.ownPID).isEmpty else { continue }
+                    currentUID: host.currentUID, ownPID: host.ownPID,
+                    allowAccessoryApps: allowAccessoryApps).isEmpty else { continue }
             } catch { result.error = String(describing: error); break }
             guard !cancelled(), host.now() < deadline else { continue }
             guard shouldRequest?(current) ?? true else { continue }
@@ -234,7 +305,8 @@ enum BlockingApps {
                 do {
                     let freshAssertions = try host.activeAssertions()
                     guard !BlockingAppsPolicy.select(assertions: freshAssertions, applications: [fresh],
-                        currentUID: host.currentUID, ownPID: host.ownPID).isEmpty else { return .noLongerBlocking }
+                        currentUID: host.currentUID, ownPID: host.ownPID,
+                        allowAccessoryApps: allowAccessoryApps).isEmpty else { return .noLongerBlocking }
                 } catch { return .unavailable(String(describing: error)) }
                 guard permitted() && !cancelled() else { return .cancelled }
                 guard host.now() < deadline else { return .timedOut }
@@ -262,6 +334,235 @@ enum BlockingApps {
         result.remainingApps = selected.filter { host.presence(of: $0) != .gone }
         result.timedOut = result.timedOut || (!result.cancelled && host.now() >= deadline && !result.remainingApps.isEmpty)
         return result
+    }
+}
+
+struct ParsedPmsetBlockerLine: Equatable {
+    let pid: Int32
+    let processName: String
+    let duration: String
+    let kind: BlockingAssertionKind
+    let assertionType: String
+    let reason: String
+    let rawLine: String
+}
+
+enum SleepBlockersCatalog {
+    private static let systemAssertionTypes: Set<String> = [
+        "PreventUserIdleSystemSleep", "PreventSystemSleep",
+        "NoIdleSleepAssertion", "PreventSystemSleepAssertion"
+    ]
+    private static let displayAssertionTypes: Set<String> = [
+        "PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion",
+        "PreventUserIdleDisplaySleepAssertion"
+    ]
+
+    static func parsePmsetLine(_ rawLine: String) -> ParsedPmsetBlockerLine? {
+        let trimmed = String(rawLine.trimmingCharacters(in: .whitespaces).prefix(400))
+        guard trimmed.hasPrefix("pid ") else { return nil }
+        let afterPID = trimmed.dropFirst(4)
+        let pidDigits = afterPID.prefix(while: \.isNumber)
+        guard !pidDigits.isEmpty, let pidValue = Int64(pidDigits),
+              pidValue > 0, pidValue <= Int64(Int32.max) else { return nil }
+        let afterDigits = afterPID.dropFirst(pidDigits.count)
+        guard afterDigits.first == "(",
+              let marker = afterDigits.range(of: "): [") else { return nil }
+        let processName = String(afterDigits[afterDigits.index(after: afterDigits.startIndex)..<marker.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let afterBracketOpen = afterDigits[marker.upperBound...]
+        guard let bracketClose = afterBracketOpen.range(of: "] ") else { return nil }
+        let remainder = afterBracketOpen[bracketClose.upperBound...].trimmingCharacters(in: .whitespaces)
+        let firstTokens = remainder.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard firstTokens.count >= 2 else { return nil }
+        let candidateDuration = String(firstTokens[0])
+        let hasDuration = candidateDuration.contains(":") && candidateDuration.allSatisfy { $0.isNumber || $0 == ":" }
+        let duration = hasDuration ? candidateDuration : ""
+        let assertionType = String(hasDuration ? firstTokens[1] : firstTokens[0])
+        let kind: BlockingAssertionKind
+        if systemAssertionTypes.contains(assertionType) { kind = .system }
+        else if displayAssertionTypes.contains(assertionType) { kind = .display }
+        else { return nil }
+
+        var reason = ""
+        if let namedRange = remainder.range(of: "named: \"") {
+            let tail = remainder[namedRange.upperBound...]
+            if let endQuote = tail.range(of: "\" Details:")?.lowerBound
+                ?? tail.range(of: "\" Localized:")?.lowerBound
+                ?? tail.range(of: "\" Timeout")?.lowerBound
+                ?? tail.lastIndex(of: "\"") {
+                reason = String(tail[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                reason = String(tail).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return ParsedPmsetBlockerLine(
+            pid: Int32(pidValue),
+            processName: processName,
+            duration: duration,
+            kind: kind,
+            assertionType: assertionType,
+            reason: reason,
+            rawLine: trimmed
+        )
+    }
+
+    static func collect(pmsetOutput: String, now: Date = Date()) -> [SleepBlockerSnapshot] {
+        collect(host: NativeBlockingAppsHost(), pmsetOutput: pmsetOutput, now: now)
+    }
+
+    /// Combines typed IOPM assertions and verified process identities with
+    /// display-only pmset metadata. A pmset string never creates a quit target.
+    static func collect(host: BlockingAppsHost, pmsetOutput: String, now: Date = Date()) -> [SleepBlockerSnapshot] {
+        let pmsetLines = pmsetOutput.components(separatedBy: .newlines).compactMap(parsePmsetLine)
+        var typedAssertions: [BlockingSleepAssertion] = []
+        var quittableByPID: [Int32: BlockingAppIdentity] = [:]
+        if host.isConsoleOwner(), let inventory = try? BlockingApps.inventory(host: host, allowAccessoryApps: true) {
+            typedAssertions = inventory.assertions
+            quittableByPID = Dictionary(uniqueKeysWithValues: inventory.applications.map { ($0.pid, $0) })
+        }
+        let allPIDs = Set(typedAssertions.map(\.pid)).union(pmsetLines.map(\.pid)).sorted()
+        var snapshots: [SleepBlockerSnapshot] = []
+        for pid in allPIDs {
+            let pidAssertions = typedAssertions.filter { $0.pid == pid }
+            let pidPmset = pmsetLines.filter { $0.pid == pid }
+            let preventsSystem = pidAssertions.contains { $0.kind == .system } || pidPmset.contains { $0.kind == .system }
+            let preventsDisplay = pidAssertions.contains { $0.kind == .display } || pidPmset.contains { $0.kind == .display }
+            guard preventsSystem || preventsDisplay else { continue }
+
+            let quitTarget = quittableByPID[pid]
+            let metadata = host.processMetadata(pid: pid)
+            let pmsetProcessName = pidPmset.first(where: { !$0.processName.isEmpty })?.processName
+                ?? pidAssertions.first(where: { !$0.processName.isEmpty })?.processName
+                ?? ""
+            let processName = !pmsetProcessName.isEmpty ? pmsetProcessName : (metadata?.processName ?? "")
+            let name = firstNonEmpty([
+                quitTarget?.displayName,
+                metadata?.displayName,
+                pmsetProcessName,
+                metadata?.processName
+            ]) ?? "PID \(pid)"
+            let bundleID = firstNonEmpty([quitTarget?.bundleID, metadata?.bundleID])
+            let bundlePath = metadata?.bundlePath
+                ?? quitTarget.flatMap { BlockingAppsPolicy.enclosingAppBundlePath(for: $0.executablePath) }
+
+            let role: SleepBlockerRoleSnapshot
+            if quitTarget != nil {
+                role = .app
+            } else if let uid = metadata?.uid, host.currentUID >= 500, uid == host.currentUID, uid != 0,
+                      pid != host.ownPID,
+                      !isSystemComponent(bundleID: bundleID, bundlePath: bundlePath, processName: processName) {
+                role = .background
+            } else {
+                role = .system
+            }
+
+            var reasons: [String] = []
+            for candidate in pidAssertions.map(\.name) + pidPmset.map(\.reason) {
+                let cleaned = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty, !reasons.contains(cleaned) {
+                    reasons.append(cleaned)
+                }
+            }
+            if reasons.isEmpty {
+                for fallbackType in pidAssertions.map(\.type) + pidPmset.map(\.assertionType) {
+                    let cleaned = fallbackType.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty, !reasons.contains(cleaned) {
+                        reasons.append(cleaned)
+                    }
+                }
+            }
+
+            let durationText: String
+            if let earliest = pidAssertions.compactMap(\.startedAt).min() {
+                durationText = formatElapsed(max(0, now.timeIntervalSince(earliest)))
+            } else {
+                durationText = pidPmset.map(\.duration).first(where: { !$0.isEmpty }) ?? ""
+            }
+
+            let rawLines = pidPmset.isEmpty
+                ? pidAssertions.map { "pid \(pid)(\(processName.isEmpty ? name : processName)): \($0.type) named: \"\($0.name)\"" }
+                : pidPmset.map(\.rawLine)
+
+            snapshots.append(SleepBlockerSnapshot(
+                pid: pid,
+                name: name,
+                processName: processName,
+                bundleID: bundleID,
+                bundlePath: bundlePath,
+                role: role,
+                preventsSystemSleep: preventsSystem,
+                preventsDisplaySleep: preventsDisplay,
+                reasons: reasons,
+                durationText: durationText,
+                rawLines: rawLines,
+                fallbackSymbol: symbol(role: role, name: name, processName: processName),
+                quitTarget: quitTarget
+            ))
+        }
+        return snapshots.sorted { lhs, rhs in
+            let leftRank = rank(lhs.role), rightRank = rank(rhs.role)
+            if leftRank != rightRank { return leftRank < rightRank }
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.pid < rhs.pid
+        }
+    }
+
+    private static func rank(_ role: SleepBlockerRoleSnapshot) -> Int {
+        switch role {
+        case .app: return 0
+        case .background: return 1
+        case .system: return 2
+        }
+    }
+
+    private static func firstNonEmpty(_ candidates: [String?]) -> String? {
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func isSystemComponent(bundleID: String?, bundlePath: String?, processName: String) -> Bool {
+        if let lowerBundle = bundleID?.lowercased() {
+            if BlockingAppsPolicy.excludedBundleIDs.contains(lowerBundle) || lowerBundle.hasPrefix("com.apple.") {
+                return true
+            }
+        }
+        if let bundlePath, BlockingAppsPolicy.isSystemPath(bundlePath) {
+            return true
+        }
+        let lowerProcess = processName.lowercased()
+        return ["powerd", "windowserver", "coreaudiod", "sharingd", "loginwindow", "launchd"].contains(lowerProcess)
+    }
+
+    private static func formatElapsed(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "" }
+        let total = Int(seconds)
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d:%02d", hours, minutes, secs)
+    }
+
+    static func symbol(role: SleepBlockerRoleSnapshot, name: String, processName: String) -> String {
+        let token = (processName.isEmpty ? name : processName).lowercased()
+        if token.contains("caffeinate") { return "cup.and.saucer.fill" }
+        if token.contains("coreaudiod") || token.contains("audio") { return "speaker.wave.2.fill" }
+        if token.contains("powerd") { return "bolt.shield.fill" }
+        if token.contains("windowserver") { return "macwindow" }
+        if token.contains("sharingd") || token.contains("screensharing") || token.contains("rapportd") {
+            return "person.2.wave.2.fill"
+        }
+        if token.contains("backupd") { return "clock.arrow.circlepath" }
+        if token.contains("bluetooth") { return "antenna.radiowaves.left.and.right" }
+        switch role {
+        case .app: return "app.fill"
+        case .background: return "terminal.fill"
+        case .system: return "gearshape.2.fill"
+        }
     }
 }
 
@@ -310,7 +611,39 @@ private final class NativeBlockingAppsHost: BlockingAppsHost {
               before.pbi_start_tvusec == after.pbi_start_tvusec else { return nil }
         return BlockingAppIdentity(pid: pid, uid: after.pbi_uid, bundleID: app.bundleIdentifier ?? "",
             launchDate: startDate(after), displayName: app.localizedName ?? app.bundleIdentifier ?? "",
-            activationRegular: app.activationPolicy == .regular, executablePath: executable)
+            activationRegular: app.activationPolicy == .regular, executablePath: executable,
+            activationAccessory: app.activationPolicy == .accessory)
+    }
+    func processMetadata(pid: Int32) -> BlockingProcessMetadata? {
+        let info = processInfo(pid: pid)
+        let running = NSRunningApplication(processIdentifier: pid)
+        let activeApp = (running?.isTerminated == false) ? running : nil
+        let comm: String = {
+            guard let pbi = info else { return "" }
+            let full = withUnsafeBytes(of: pbi.pbi_name) { raw in
+                String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+            if !full.isEmpty { return full }
+            return withUnsafeBytes(of: pbi.pbi_comm) { raw in
+                String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+        }()
+        let execPath = activeApp?.executableURL?.path ?? ""
+        let execName = execPath.isEmpty ? "" : (execPath as NSString).lastPathComponent
+        let displayName = activeApp?.localizedName ?? ""
+        let processName = !comm.isEmpty ? comm : execName
+        let bundleID = activeApp?.bundleIdentifier
+        let bundlePath = activeApp?.bundleURL?.path
+            ?? (execPath.isEmpty ? nil : BlockingAppsPolicy.enclosingAppBundlePath(for: execPath))
+        if info == nil && activeApp == nil { return nil }
+        return BlockingProcessMetadata(
+            pid: pid,
+            uid: info?.pbi_uid,
+            displayName: displayName,
+            processName: processName,
+            bundleID: bundleID?.isEmpty == true ? nil : bundleID,
+            bundlePath: bundlePath
+        )
     }
     func presence(of identity: BlockingAppIdentity) -> BlockingProcessPresence {
         if let info = processInfo(pid: identity.pid) {

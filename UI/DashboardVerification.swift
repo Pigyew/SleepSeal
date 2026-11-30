@@ -180,6 +180,27 @@ enum DashboardVerification {
                         localized.onAction = previousHandler
                     }
 
+                    if language == .english && scheme == .light && page == .diagnostics {
+                        let nodes = accessibilityNodes(window)
+                        guard let quitButton = nodes.compactMap({ $0 as? NSButton })
+                            .first(where: { $0.accessibilityIdentifier() == "SleepSeal.quitBlocker.47769" }) else {
+                            throw Failure(description: "Eligible sleep blocker row must expose a native Quit button")
+                        }
+                        try check(quitButton.accessibilityLabel() == "Quit Desktop Assistant",
+                                  "Per-app Quit button must expose an app-specific accessible label")
+                        let previousHandler = localized.onAction
+                        var quitPIDs: [Int32] = []
+                        localized.onAction = {
+                            if case .quitBlocker(let target) = $0 { quitPIDs.append(target.pid) }
+                        }
+                        _ = quitButton.accessibilityPerformPress()
+                        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+                        try check(quitPIDs == [47769], "Pressing Quit on a blocker row must dispatch its verified target once")
+                        try check(window.makeFirstResponder(quitButton) && window.firstResponder === quitButton,
+                                  "Per-app Quit button must accept keyboard focus")
+                        localized.onAction = previousHandler
+                    }
+
                     try check(bitmap.pixelsWide >= 800 && bitmap.pixelsHigh >= 560, "Snapshot is unexpectedly clipped")
                 }
             }

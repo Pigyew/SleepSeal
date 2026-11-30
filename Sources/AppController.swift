@@ -188,7 +188,39 @@ import CoreBluetooth
             UIPermission(id: "helper", titleKey: "permission.helper", detailKey: status.helperReady ? "permission.ready" : "permission.missing", ready: status.helperReady, action: .repairInstallation),
             UIPermission(id: "events", titleKey: "permission.events", detailKey: status.eventsReady ? "permission.ready" : "permission.missing", ready: status.eventsReady, action: .repairInstallation)
         ]
-        model.sleepBlockers = status.blockers; model.blockersLoaded = true
+        model.sleepBlockers = status.blockers
+        model.sleepBlockerItems = status.blockerDetails.map { item in
+            let role: UISleepBlockerRole
+            switch item.role {
+            case .app: role = .app
+            case .background: role = .background
+            case .system: role = .system
+            }
+            let target = item.quitTarget.map {
+                UISleepBlockerTarget(
+                    pid: $0.pid, uid: $0.uid, bundleID: $0.bundleID, launchDate: $0.launchDate,
+                    displayName: $0.displayName, activationRegular: $0.activationRegular,
+                    activationAccessory: $0.activationAccessory, executablePath: $0.executablePath
+                )
+            }
+            return UISleepBlocker(
+                id: "\(item.pid)-\(item.bundleID ?? item.processName)-\(item.role.rawValue)",
+                pid: item.pid,
+                name: item.name,
+                processName: item.processName,
+                bundleID: item.bundleID,
+                role: role,
+                preventsSystemSleep: item.preventsSystemSleep,
+                preventsDisplaySleep: item.preventsDisplaySleep,
+                reasons: item.reasons,
+                durationText: item.durationText,
+                rawLines: item.rawLines,
+                icon: blockerIcon(for: item),
+                fallbackSymbol: item.fallbackSymbol,
+                target: target
+            )
+        }
+        model.blockersLoaded = true
         if let result = status.blockerCleanup {
             var lines = [String(format: model.text("blockers.result"), result.requestedCount, result.terminatedCount, result.remainingCount)]
             if result.cancelled { lines.append(model.text("blockers.cancelled")) }
@@ -205,6 +237,23 @@ import CoreBluetooth
         lastRuntimeFailure = status.failure
         if model.onboardingRequired && !onboardingPresented { onboardingPresented = true; showDashboard() }
         makeMenu()
+    }
+    private var blockerIconCache: [String: NSImage] = [:]
+    private func blockerIcon(for snapshot: SleepBlockerSnapshot) -> NSImage? {
+        if let bundlePath = snapshot.bundlePath, !bundlePath.isEmpty {
+            if let cached = blockerIconCache[bundlePath] { return cached }
+            if FileManager.default.fileExists(atPath: bundlePath) {
+                let image = NSWorkspace.shared.icon(forFile: bundlePath)
+                if blockerIconCache.count > 128 { blockerIconCache.removeAll() }
+                blockerIconCache[bundlePath] = image
+                return image
+            }
+        }
+        if let app = NSRunningApplication(processIdentifier: snapshot.pid), !app.isTerminated,
+           app.bundleURL != nil, let icon = app.icon {
+            return icon
+        }
+        return nil
     }
     private func time(_ date: Date) -> String { let f = DateFormatter(); f.locale = Locale(identifier: model.language.localeIdentifier); f.dateStyle = .short; f.timeStyle = .short; return f.string(from: date) }
     private static func modifierSymbols(_ raw: Int) -> String {
@@ -263,6 +312,10 @@ import CoreBluetooth
             if !enabled { watcher?.cancelBlockingAppRequests() }
             beginAction()
             watcher?.changeConfiguration({ $0.quitBlockingApps = enabled }) { [weak self] error in self?.complete(error) }
+        case .quitBlocker(let target):
+            quitBlockers([target])
+        case .quitAllBlockers(let targets):
+            quitBlockers(targets)
         case .setPaused(let paused):
             guard let watcher else { return }; beginAction()
             let save = { [weak self] in watcher.changeConfiguration({ $0.protectionPaused = paused }) { error in self?.complete(error) } }
@@ -307,6 +360,53 @@ import CoreBluetooth
             beginAction(); watcher?.applyPower(nil, restore: true) { [weak self] error in self?.complete(error, success: "feedback.restored") }
         case .exportDiagnostics: exportDiagnostics()
         case .uninstall(let restorePower): uninstall(restorePower: restorePower)
+        }
+    }
+    private func quitBlockers(_ targets: [UISleepBlockerTarget]) {
+        guard !targets.isEmpty, let watcher else { return }
+        let identities = targets.map {
+            BlockingAppIdentity(
+                pid: $0.pid, uid: $0.uid, bundleID: $0.bundleID, launchDate: $0.launchDate,
+                displayName: $0.displayName, activationRegular: $0.activationRegular,
+                executablePath: $0.executablePath, activationAccessory: $0.activationAccessory
+            )
+        }
+        beginAction()
+        model.quittingBlockerPIDs = Set(targets.map(\.pid))
+        watcher.quitBlockingApps(identities) { [weak self] result, error in
+            guard let self else { return }
+            self.model.quittingBlockerPIDs.removeAll()
+            if self.pendingActions > 0 { self.pendingActions -= 1 }
+            guard !self.uninstallInProgress && !self.quitInProgress else { return }
+            self.model.isBusy = self.pendingActions > 0
+            if let error {
+                if !self.uninstallCommitted { self.watcher?.resumeAfterFailedControl() }
+                self.feedback(error)
+                return
+            }
+            self.runtimeFeedbackActive = false
+            let separator = self.model.language.localeIdentifier.hasPrefix("zh") ? "、" : ", "
+            if result.candidateCount == 0 {
+                self.model.feedbackKey = "feedback.blockerNoLongerActive"
+                self.model.feedbackDetail = ""
+                self.model.feedbackIsError = false
+            } else if result.remainingApps.isEmpty {
+                self.model.feedbackKey = targets.count == 1 ? "feedback.blockerQuit" : "feedback.blockersQuitAll"
+                self.model.feedbackDetail = result.terminatedApps
+                    .map { $0.displayName.isEmpty ? $0.bundleID : $0.displayName }
+                    .joined(separator: separator)
+                self.model.feedbackIsError = false
+            } else {
+                let names = result.remainingApps
+                    .map { $0.displayName.isEmpty ? $0.bundleID : $0.displayName }
+                    .joined(separator: separator)
+                let key = result.requestedCount > 0
+                    ? "feedback.blockerStillRunning.prompt"
+                    : "feedback.blockerStillRunning.declined"
+                self.model.feedbackKey = "feedback.blockerStillRunning"
+                self.model.feedbackDetail = String(format: self.model.text(key), names)
+                self.model.feedbackIsError = true
+            }
         }
     }
     nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) { Task { @MainActor in watcher?.requestRefresh() } }

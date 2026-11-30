@@ -7,7 +7,21 @@ struct BlockingAppIdentity: Hashable {
     let launchDate: Date
     let displayName: String
     let activationRegular: Bool
+    let activationAccessory: Bool
     let executablePath: String
+
+    init(pid: Int32, uid: UInt32, bundleID: String, launchDate: Date,
+         displayName: String, activationRegular: Bool, executablePath: String,
+         activationAccessory: Bool = false) {
+        self.pid = pid
+        self.uid = uid
+        self.bundleID = bundleID
+        self.launchDate = launchDate
+        self.displayName = displayName
+        self.activationRegular = activationRegular
+        self.activationAccessory = activationAccessory
+        self.executablePath = executablePath
+    }
 }
 
 enum BlockingAssertionKind: String, Codable {
@@ -17,11 +31,25 @@ enum BlockingAssertionKind: String, Codable {
 struct BlockingSleepAssertion: Equatable {
     let pid: Int32
     let kind: BlockingAssertionKind
+    let type: String
+    let name: String
+    let processName: String
+    let startedAt: Date?
+
+    init(pid: Int32, kind: BlockingAssertionKind, type: String = "", name: String = "",
+         processName: String = "", startedAt: Date? = nil) {
+        self.pid = pid
+        self.kind = kind
+        self.type = type
+        self.name = name
+        self.processName = processName
+        self.startedAt = startedAt
+    }
 }
 
 /// This option permits only normal quit requests to the current user's ordinary
-/// foreground-capable apps. It never permits process signals, service stops,
-/// administrator commands, bypassing a save dialog, or automatic relaunch.
+/// apps. It never permits process signals, service stops, administrator
+/// commands, bypassing a save dialog, or automatic relaunch.
 enum BlockingAppsPolicy {
     static let excludedBundleIDs: Set<String> = [
         "local.sleepseal.guard", "com.apple.finder", "com.apple.dock",
@@ -33,14 +61,20 @@ enum BlockingAppsPolicy {
     ]
 
     static func select(assertions: [BlockingSleepAssertion], applications: [BlockingAppIdentity],
-                       currentUID: UInt32, ownPID: Int32) -> [BlockingAppIdentity] {
+                       currentUID: UInt32, ownPID: Int32, allowAccessoryApps: Bool = false) -> [BlockingAppIdentity] {
         let blockingPIDs = Set(assertions.map(\.pid))
         // Conflicting metadata for one PID is ambiguous, so skip it entirely.
         let byPID = Dictionary(grouping: applications, by: \.pid)
         return blockingPIDs.sorted().compactMap { pid in
             guard let candidates = byPID[pid], let first = candidates.first,
-                  candidates.allSatisfy({ sameProcess(first, $0) && first.activationRegular == $0.activationRegular }),
-                  eligible(first, currentUID: currentUID, ownPID: ownPID) else { return nil }
+                  candidates.allSatisfy({
+                      sameProcess(first, $0)
+                          && first.activationRegular == $0.activationRegular
+                          && first.activationAccessory == $0.activationAccessory
+                  }),
+                  allowAccessoryApps
+                      ? manuallyEligible(first, currentUID: currentUID, ownPID: ownPID)
+                      : eligible(first, currentUID: currentUID, ownPID: ownPID) else { return nil }
             return first
         }
     }
@@ -52,8 +86,52 @@ enum BlockingAppsPolicy {
     }
 
     static func eligible(_ app: BlockingAppIdentity, currentUID: UInt32, ownPID: Int32) -> Bool {
+        guard hasValidBaseIdentity(app, currentUID: currentUID, ownPID: ownPID),
+              app.activationRegular else { return false }
+        return true
+    }
+
+    /// Explicit user-initiated quit in the dashboard also permits standalone
+    /// user menu-bar / accessory `.app` bundles (e.g. apps that hide their Dock
+    /// icon when their main window closes), while still excluding Apple system
+    /// services, nested framework/XPC helpers, and raw CLI processes.
+    static func manuallyEligible(_ app: BlockingAppIdentity, currentUID: UInt32, ownPID: Int32) -> Bool {
+        if eligible(app, currentUID: currentUID, ownPID: ownPID) { return true }
+        guard hasValidBaseIdentity(app, currentUID: currentUID, ownPID: ownPID),
+              app.activationAccessory else { return false }
+        let bundle = app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !bundle.hasPrefix("com.apple."),
+              !isSystemPath(app.executablePath),
+              isStandaloneAppExecutable(app.executablePath) else { return false }
+        return true
+    }
+
+    static func enclosingAppBundlePath(for path: String) -> String? {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        let components = (path as NSString).pathComponents
+        guard let index = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) else { return nil }
+        return NSString.path(withComponents: Array(components.prefix(index + 1)))
+    }
+
+    static func isSystemPath(_ path: String) -> Bool {
+        ["/System/", "/usr/", "/bin/", "/sbin/", "/Library/Apple/"].contains { path.hasPrefix($0) }
+    }
+
+    static func isStandaloneAppExecutable(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        guard lower.contains(".app/contents/macos/"),
+              !lower.contains("/contents/frameworks/"),
+              !lower.contains("/contents/library/"),
+              !lower.contains("/contents/plugins/"),
+              !lower.contains("/contents/xpcservices/"),
+              !lower.contains(".xpc/") else { return false }
+        let appBundles = (path as NSString).pathComponents.filter { $0.lowercased().hasSuffix(".app") }
+        return appBundles.count == 1
+    }
+
+    private static func hasValidBaseIdentity(_ app: BlockingAppIdentity, currentUID: UInt32, ownPID: Int32) -> Bool {
         guard currentUID >= 500, app.uid == currentUID, app.uid != 0,
-              app.pid > 1, app.pid != ownPID, app.activationRegular,
+              app.pid > 1, app.pid != ownPID,
               !app.bundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !excludedBundleIDs.contains(app.bundleID.lowercased()),
               app.launchDate.timeIntervalSince1970.isFinite,

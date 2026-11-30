@@ -99,6 +99,52 @@ struct UIPermission: Identifiable {
     var action: DashboardAction?
 }
 
+struct UISleepBlockerTarget: Hashable {
+    let pid: Int32
+    let uid: UInt32
+    let bundleID: String
+    let launchDate: Date
+    let displayName: String
+    let activationRegular: Bool
+    let activationAccessory: Bool
+    let executablePath: String
+}
+
+enum UISleepBlockerRole: String, Equatable {
+    case app
+    case background
+    case system
+}
+
+struct UISleepBlocker: Identifiable, Equatable {
+    let id: String
+    let pid: Int32
+    let name: String
+    let processName: String
+    let bundleID: String?
+    let role: UISleepBlockerRole
+    let preventsSystemSleep: Bool
+    let preventsDisplaySleep: Bool
+    let reasons: [String]
+    let durationText: String
+    let rawLines: [String]
+    let icon: NSImage?
+    let fallbackSymbol: String
+    let target: UISleepBlockerTarget?
+
+    var canQuit: Bool { role == .app && target != nil }
+
+    static func == (lhs: UISleepBlocker, rhs: UISleepBlocker) -> Bool {
+        lhs.id == rhs.id && lhs.pid == rhs.pid && lhs.name == rhs.name
+            && lhs.processName == rhs.processName && lhs.bundleID == rhs.bundleID
+            && lhs.role == rhs.role && lhs.preventsSystemSleep == rhs.preventsSystemSleep
+            && lhs.preventsDisplaySleep == rhs.preventsDisplaySleep
+            && lhs.reasons == rhs.reasons && lhs.durationText == rhs.durationText
+            && lhs.rawLines == rhs.rawLines && lhs.fallbackSymbol == rhs.fallbackSymbol
+            && lhs.target == rhs.target
+    }
+}
+
 enum DashboardAction {
     case refresh
     case enableProtection
@@ -109,6 +155,8 @@ enum DashboardAction {
     case setPaused(Bool)
     case setLogin(Bool)
     case setQuitBlockingApps(Bool)
+    case quitBlocker(UISleepBlockerTarget)
+    case quitAllBlockers([UISleepBlockerTarget])
     case setLanguage(UILanguage)
     case openHotCorners
     case openBluetoothSettings
@@ -160,6 +208,8 @@ final class DashboardModel: ObservableObject {
     @Published var powerErrorKey: String? = nil
     @Published var permissions: [UIPermission] = []
     @Published var sleepBlockers: [String] = []
+    @Published var sleepBlockerItems: [UISleepBlocker] = []
+    @Published var quittingBlockerPIDs: Set<Int32> = []
     @Published var blockersLoaded = false
     @Published var appVersion = DashboardModel.versionLabel(infoDictionary: Bundle.main.infoDictionary)
     private var onboardingCompleted = false
@@ -171,7 +221,21 @@ final class DashboardModel: ObservableObject {
     func send(_ action: DashboardAction) { onAction?(action) }
     var policyDirty: Bool { policy != savedPolicy }
     var canUseActions: Bool { serviceAvailable && settingsReady && !isBusy && isEnabled && !onboardingRequired }
+    var canQuitBlockers: Bool { settingsReady && serviceAvailable && !isBusy && !uninstallCleanupPending }
+    var appSleepBlockers: [UISleepBlocker] { sleepBlockerItems.filter { $0.role == .app } }
+    var otherSleepBlockers: [UISleepBlocker] { sleepBlockerItems.filter { $0.role != .app } }
     var powerDirty: Bool { !powerDrafts.isEmpty }
+
+    func quitSleepBlocker(_ blocker: UISleepBlocker) {
+        guard canQuitBlockers, blocker.canQuit, let target = blocker.target else { return }
+        send(.quitBlocker(target))
+    }
+
+    func quitAllSleepBlockers() {
+        let targets = appSleepBlockers.compactMap(\.target)
+        guard canQuitBlockers, !targets.isEmpty else { return }
+        send(.quitAllBlockers(targets))
+    }
 
     static func versionLabel(infoDictionary: [String: Any]?) -> String {
         guard let value = infoDictionary?["CFBundleShortVersionString"] as? String,
@@ -276,6 +340,46 @@ final class DashboardModel: ObservableObject {
         model.powerProfiles = [.battery: UIPowerProfile(values: ["displaysleep": 5, "sleep": 10, "powermode": 0], supportedModes: [0, 1], modeKey: "powermode", available: true), .adapter: UIPowerProfile(values: ["displaysleep": 15, "sleep": 30, "powermode": 0], supportedModes: [0, 1, 2], modeKey: "powermode", available: true)]
         model.powerLoaded = true
         model.blockersLoaded = true
+        let mockLaunch = Date(timeIntervalSince1970: 1_700_000_000)
+        let firstTarget = UISleepBlockerTarget(
+            pid: 47769, uid: 501, bundleID: "org.example.Assistant", launchDate: mockLaunch,
+            displayName: "Desktop Assistant", activationRegular: true, activationAccessory: false,
+            executablePath: "/Applications/Desktop Assistant.app/Contents/MacOS/Desktop Assistant"
+        )
+        let secondTarget = UISleepBlockerTarget(
+            pid: 17049, uid: 501, bundleID: "org.example.RemoteViewer", launchDate: mockLaunch,
+            displayName: "Remote Session", activationRegular: false, activationAccessory: true,
+            executablePath: "/Applications/Remote Session.app/Contents/MacOS/Remote Session"
+        )
+        model.sleepBlockerItems = [
+            UISleepBlocker(
+                id: "47769-org.example.Assistant", pid: 47769, name: "Desktop Assistant",
+                processName: "Desktop Assistant", bundleID: "org.example.Assistant", role: .app,
+                preventsSystemSleep: true, preventsDisplaySleep: false,
+                reasons: ["Active desktop session"], durationText: "01:24:10",
+                rawLines: ["pid 47769(Desktop Assistant): [0x0001] 01:24:10 NoIdleSleepAssertion named: \"Active desktop session\""],
+                icon: mockBadgeIcon(symbol: "sparkles.rectangle.stack.fill", color: .systemOrange),
+                fallbackSymbol: "app.fill", target: firstTarget
+            ),
+            UISleepBlocker(
+                id: "17049-org.example.RemoteViewer", pid: 17049, name: "Remote Session",
+                processName: "RemoteSession", bundleID: "org.example.RemoteViewer", role: .app,
+                preventsSystemSleep: true, preventsDisplaySleep: true,
+                reasons: ["Remote Disable Idle System Sleep"], durationText: "00:42:18",
+                rawLines: ["pid 17049(RemoteSession): [0x0002] 00:42:18 PreventUserIdleSystemSleep named: \"Remote Disable Idle System Sleep\""],
+                icon: mockBadgeIcon(symbol: "display.2", color: .systemBlue),
+                fallbackSymbol: "app.fill", target: secondTarget
+            ),
+            UISleepBlocker(
+                id: "356-system-powerd", pid: 356, name: "powerd",
+                processName: "powerd", bundleID: nil, role: .system,
+                preventsSystemSleep: true, preventsDisplaySleep: false,
+                reasons: ["Powerd - Prevent sleep while display is on"], durationText: "03:15:00",
+                rawLines: ["pid 356(powerd): [0x0003] 03:15:00 PreventUserIdleSystemSleep named: \"Powerd - Prevent sleep while display is on\""],
+                icon: nil, fallbackSymbol: "bolt.shield.fill", target: nil
+            )
+        ]
+        model.sleepBlockers = model.sleepBlockerItems.flatMap(\.rawLines)
         model.permissions = [UIPermission(id: "bluetooth", titleKey: "permission.bluetooth", detailKey: "permission.ready", ready: true, action: nil), UIPermission(id: "helper", titleKey: "permission.helper", detailKey: "permission.ready", ready: true, action: nil)]
         model.onAction = { [weak model] action in
             guard let model else { return }
@@ -284,11 +388,42 @@ final class DashboardModel: ObservableObject {
             case .setPaused(let paused): model.isPaused = paused
             case .setLogin(let enabled): model.loginEnabled = enabled
             case .setQuitBlockingApps(let enabled): model.quitBlockingApps = enabled
+            case .quitBlocker(let target):
+                model.sleepBlockerItems.removeAll { $0.target == target }
+                model.sleepBlockers = model.sleepBlockerItems.flatMap(\.rawLines)
+                model.feedbackKey = "mock.action"; model.feedbackIsError = false
+            case .quitAllBlockers(let targets):
+                let targetSet = Set(targets)
+                model.sleepBlockerItems.removeAll { item in item.target.map(targetSet.contains) == true }
+                model.sleepBlockers = model.sleepBlockerItems.flatMap(\.rawLines)
+                model.feedbackKey = "mock.action"; model.feedbackIsError = false
             case .setLanguage(let language): model.language = language
             case .enableProtection: model.updateOnboarding(completed: true); model.isEnabled = true
             default: model.feedbackKey = "mock.action"; model.feedbackIsError = false
             }
         }
         return model
+    }
+
+    private static func mockBadgeIcon(symbol: String, color: NSColor) -> NSImage {
+        let size = NSSize(width: 64, height: 64)
+        return NSImage(size: size, flipped: false) { bounds in
+            let rect = bounds.insetBy(dx: 4, dy: 4)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 13, yRadius: 13)
+            color.withAlphaComponent(0.9).setFill()
+            path.fill()
+            let configuration = NSImage.SymbolConfiguration(pointSize: 28, weight: .semibold)
+                .applying(.init(paletteColors: [.white]))
+            if let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+                .withSymbolConfiguration(configuration) {
+                let glyphSize = glyph.size
+                let origin = NSPoint(
+                    x: (bounds.width - glyphSize.width) / 2,
+                    y: (bounds.height - glyphSize.height) / 2
+                )
+                glyph.draw(in: NSRect(origin: origin, size: glyphSize))
+            }
+            return true
+        }
     }
 }

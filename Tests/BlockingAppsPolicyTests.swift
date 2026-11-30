@@ -53,7 +53,8 @@ private func begin(_ coordinator: BlockingAppsCoordinator, configuration: AppCon
             ("new user activity starts a new idle episode", inputReset),
             ("wake disable and explicit sleep invalidate queued work", explicitResets),
             ("invalid measurements and budgets are rejected", invalidInputs),
-            ("a batch limits work while preserving remaining candidates", boundedBatch)
+            ("a batch limits work while preserving remaining candidates", boundedBatch),
+            ("standalone menu-bar apps are manually quittable while system and nested helpers are not", manualAccessoryEligibility)
         ]
         for (name, test) in tests { try test(); print("PASS: \(name)") }
         print("\(tests.count) blocking-app policy tests passed; no apps were closed or signaled.")
@@ -225,5 +226,46 @@ private func begin(_ coordinator: BlockingAppsCoordinator, configuration: AppCon
         for candidate in batch.applications { _ = coordinator.claim(candidate, in: batch, current: candidate, at: 1000.1) }
         let remaining = begin(coordinator, idle: 610, assertions: assertions, applications: candidates, at: 1010)!
         try expect(remaining.applications.count == 18, "Unattempted candidates were lost or previously prompted apps repeated")
+    }
+    static func manualAccessoryEligibility() throws {
+        let menuBarApp = BlockingAppIdentity(
+            pid: 17049, uid: uid, bundleID: "com.netease.uuremote", launchDate: launch,
+            displayName: "网易UU远程", activationRegular: false,
+            executablePath: "/Applications/UURemote.app/Contents/MacOS/UURemote",
+            activationAccessory: true
+        )
+        try expect(!BlockingAppsPolicy.eligible(menuBarApp, currentUID: uid, ownPID: ownPID),
+                   "Automatic background policy must remain restricted to regular apps")
+        try expect(BlockingAppsPolicy.manuallyEligible(menuBarApp, currentUID: uid, ownPID: ownPID),
+                   "Standalone menu-bar user apps must be manually quittable in the dashboard")
+        try expect(BlockingAppsPolicy.enclosingAppBundlePath(for: menuBarApp.executablePath) == "/Applications/UURemote.app",
+                   "Resolve enclosing .app bundle path for app icon lookup")
+
+        let rejected = [
+            BlockingAppIdentity(pid: 201, uid: uid, bundleID: "com.apple.Spotlight", launchDate: launch,
+                                displayName: "Spotlight", activationRegular: false,
+                                executablePath: "/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight",
+                                activationAccessory: true),
+            BlockingAppIdentity(pid: 202, uid: uid, bundleID: "org.example.Helper", launchDate: launch,
+                                displayName: "Helper", activationRegular: false,
+                                executablePath: "/Applications/Browser.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper",
+                                activationAccessory: true),
+            BlockingAppIdentity(pid: 203, uid: uid, bundleID: "org.example.CLI", launchDate: launch,
+                                displayName: "caffeinate", activationRegular: false,
+                                executablePath: "/usr/bin/caffeinate",
+                                activationAccessory: true),
+            BlockingAppIdentity(pid: 204, uid: uid, bundleID: "org.example.Prohibited", launchDate: launch,
+                                displayName: "Daemon", activationRegular: false,
+                                executablePath: "/Applications/Daemon.app/Contents/MacOS/Daemon",
+                                activationAccessory: false)
+        ]
+        for candidate in rejected {
+            try expect(!BlockingAppsPolicy.manuallyEligible(candidate, currentUID: uid, ownPID: ownPID),
+                       "System service, nested framework helper or non-UI daemon \(candidate.bundleID) was accepted")
+        }
+        try expect(BlockingAppsPolicy.enclosingAppBundlePath(for: rejected[1].executablePath) == "/Applications/Browser.app",
+                   "Nested helper resolves outermost .app bundle for display icon")
+        try expect(BlockingAppsPolicy.enclosingAppBundlePath(for: "/usr/libexec/powerd") == nil,
+                   "Non-bundled daemon has no .app path")
     }
 }

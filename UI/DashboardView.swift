@@ -313,21 +313,7 @@ struct DashboardView: View {
                 Text(model.text(model.guardPending ? "diagnostics.pending" : "diagnostics.noPending")).foregroundStyle(.secondary)
                 Button(model.text("action.restore")) { model.send(.restoreProtection) }.disabled(!model.guardPending || model.isBusy)
             }
-            SealSection(model.text("diagnostics.blockers")) {
-                if !model.blockersLoaded { Text(model.text("diagnostics.blockers.loading")).foregroundStyle(.secondary) }
-                else if model.sleepBlockers.isEmpty { Text(model.text("diagnostics.noBlockers")).foregroundStyle(.secondary) }
-                else { ForEach(Array(model.sleepBlockers.enumerated()), id: \.offset) { _, value in Text(value).font(.callout).textSelection(.enabled) } }
-                SealNote(text: model.text("diagnostics.blockers.help"))
-                Divider()
-                Toggle(model.text("blockers.quit.title"), isOn: Binding(get: { model.quitBlockingApps }, set: { model.requestQuitBlockingApps($0) }))
-                    .disabled(!model.settingsReady || !model.serviceAvailable || (model.isBusy && !(model.quitBlockingApps && model.canCancelSleepPreparation)))
-                    .accessibilityHint(model.text("blockers.quit.help"))
-                Text(model.text(model.quitBlockingApps ? "blockers.quit.enabled" : "blockers.quit.help"))
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if !model.blockerCleanupDetail.isEmpty {
-                    Text(model.blockerCleanupDetail).font(.callout).textSelection(.enabled)
-                }
-            }
+            SleepBlockersSectionView(model: model)
             HStack {
                 Button(model.text("action.export")) { model.send(.exportDiagnostics) }.disabled(model.isBusy)
                 Text(model.text("diagnostics.export.help")).font(.caption).foregroundStyle(.secondary)
@@ -549,5 +535,261 @@ private struct CornerMap: View {
             if !value.modifierSymbols.isEmpty { Text(value.modifierSymbols).font(.system(.caption, design: .monospaced)) }
         }.frame(maxWidth: .infinity, alignment: id.hasSuffix("l") ? .leading : .trailing)
             .accessibilityElement(children: .combine)
+    }
+}
+
+private struct SleepBlockersSectionView: View {
+    @ObservedObject var model: DashboardModel
+    @State private var showRawAssertions = false
+
+    var body: some View {
+        SealSection(model.text("diagnostics.blockers"), subtitle: model.text("diagnostics.blockers.subtitle")) {
+            if !model.blockersLoaded {
+                Text(model.text("diagnostics.blockers.loading")).foregroundStyle(.secondary)
+            } else if model.sleepBlockerItems.isEmpty && model.sleepBlockers.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(SleepSealTheme.accent)
+                        .accessibilityHidden(true)
+                    Text(model.text("diagnostics.noBlockers"))
+                        .foregroundStyle(.secondary)
+                }
+            } else if model.sleepBlockerItems.isEmpty {
+                ForEach(Array(model.sleepBlockers.enumerated()), id: \.offset) { _, value in
+                    Text(value).font(.callout).textSelection(.enabled)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Label(
+                            String(format: model.text("blockers.group.apps"), model.appSleepBlockers.count),
+                            systemImage: "app.badge"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        Spacer(minLength: 8)
+                        if model.appSleepBlockers.count >= 2 {
+                            Button {
+                                model.quitAllSleepBlockers()
+                            } label: {
+                                Label(model.text("blockers.action.quitAll"), systemImage: "xmark.circle")
+                            }
+                            .controlSize(.small)
+                            .disabled(!model.canQuitBlockers)
+                            .accessibilityIdentifier("SleepSeal.quitAllBlockers")
+                        }
+                    }
+
+                    if model.appSleepBlockers.isEmpty {
+                        SealNote(text: model.text("blockers.group.apps.none"), symbol: "checkmark.circle")
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(model.appSleepBlockers) { blocker in
+                                SleepBlockerRow(model: model, blocker: blocker)
+                            }
+                        }
+                    }
+
+                    if !model.otherSleepBlockers.isEmpty {
+                        Label(
+                            String(format: model.text("blockers.group.system"), model.otherSleepBlockers.count),
+                            systemImage: "gearshape.2"
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+
+                        VStack(spacing: 8) {
+                            ForEach(model.otherSleepBlockers) { blocker in
+                                SleepBlockerRow(model: model, blocker: blocker)
+                            }
+                        }
+                    }
+
+                    if !model.sleepBlockers.isEmpty {
+                        DisclosureGroup(
+                            String(format: model.text("blockers.raw.title"), model.sleepBlockers.count),
+                            isExpanded: $showRawAssertions
+                        ) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(model.sleepBlockers.enumerated()), id: \.offset) { _, value in
+                                    Text(value)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            SealNote(text: model.text("diagnostics.blockers.help"))
+            Divider()
+            Toggle(model.text("blockers.quit.title"), isOn: Binding(get: { model.quitBlockingApps }, set: { model.requestQuitBlockingApps($0) }))
+                .disabled(!model.settingsReady || !model.serviceAvailable || (model.isBusy && !(model.quitBlockingApps && model.canCancelSleepPreparation)))
+                .accessibilityHint(model.text("blockers.quit.help"))
+            Text(model.text(model.quitBlockingApps ? "blockers.quit.enabled" : "blockers.quit.help"))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !model.blockerCleanupDetail.isEmpty {
+                Text(model.blockerCleanupDetail).font(.callout).textSelection(.enabled)
+            }
+        }
+    }
+}
+
+private struct SleepBlockerRow: View {
+    @ObservedObject var model: DashboardModel
+    let blocker: UISleepBlocker
+
+    private var metadataSummary: String {
+        var parts: [String] = []
+        if !blocker.durationText.isEmpty {
+            parts.append(String(format: model.text("blockers.duration"), blocker.durationText))
+        }
+        if !blocker.processName.isEmpty,
+           blocker.processName.caseInsensitiveCompare(blocker.name) != .orderedSame {
+            parts.append("\(blocker.processName) (PID \(blocker.pid))")
+        } else {
+            parts.append("PID \(blocker.pid)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            iconView
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(blocker.name)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if blocker.role == .system {
+                        SleepBlockerBadge(text: model.text("blockers.role.system"), tint: .secondary)
+                    } else if blocker.role == .background {
+                        SleepBlockerBadge(text: model.text("blockers.role.background"), tint: .secondary)
+                    }
+                    if blocker.preventsSystemSleep {
+                        SleepBlockerBadge(text: model.text("blockers.badge.systemSleep"), tint: .orange)
+                    }
+                    if blocker.preventsDisplaySleep {
+                        SleepBlockerBadge(text: model.text("blockers.badge.displaySleep"), tint: SleepSealTheme.accent)
+                    }
+                }
+                if !blocker.reasons.isEmpty {
+                    Text(blocker.reasons.joined(separator: " · "))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Text(metadataSummary)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            trailingControl
+        }
+        .padding(12)
+        .background(SleepSealTheme.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(SleepSealTheme.separator.opacity(0.45)))
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder private var iconView: some View {
+        if let icon = blocker.icon {
+            Image(nsImage: icon)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 36, height: 36)
+                .accessibilityHidden(true)
+        } else {
+            RoundedRectangle(cornerRadius: 8)
+                .fill((blocker.role == .app ? SleepSealTheme.accent : Color.secondary).opacity(0.14))
+                .frame(width: 36, height: 36)
+                .overlay(
+                    Image(systemName: blocker.fallbackSymbol)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(blocker.role == .app ? SleepSealTheme.accent : Color.secondary)
+                )
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var trailingControl: some View {
+        if blocker.canQuit {
+            if model.quittingBlockerPIDs.contains(blocker.pid) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(model.text("blockers.action.quitting"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                NativeBlockerQuitButton(
+                    title: model.text("blockers.action.quit"),
+                    accessibilityLabel: String(format: model.text("blockers.action.quitApp"), blocker.name),
+                    identifier: "SleepSeal.quitBlocker.\(blocker.pid)",
+                    enabled: model.canQuitBlockers
+                ) {
+                    model.quitSleepBlocker(blocker)
+                }
+            }
+        } else {
+            Text(model.text(blocker.role == .system ? "blockers.managedBySystem" : "blockers.backgroundOnly"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct SleepBlockerBadge: View {
+    let text: String
+    let tint: Color
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+    }
+}
+
+private struct NativeBlockerQuitButton: NSViewRepresentable {
+    let title: String
+    let accessibilityLabel: String
+    let identifier: String
+    let enabled: Bool
+    let action: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.press))
+        button.bezelStyle = .rounded
+        button.controlSize = .regular
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        button.setAccessibilityIdentifier(identifier)
+        return button
+    }
+    func updateNSView(_ button: NSButton, context: Context) {
+        button.title = title
+        button.setAccessibilityElement(true)
+        button.setAccessibilityLabel(accessibilityLabel)
+        button.setAccessibilityIdentifier(identifier)
+        button.isEnabled = enabled
+        context.coordinator.action = action
+    }
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(action: @escaping () -> Void) { self.action = action }
+        @objc func press() { action() }
     }
 }
