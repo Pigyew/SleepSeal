@@ -12,6 +12,7 @@ struct RuntimeStatus {
     var hasPowerBackup = false
     var corners: [HotCornerConfiguration] = []
     var blockers: [String] = []
+    var blockerDetails: [SleepBlockerSnapshot] = []
     var blockerCleanup: BlockingAppsResult?
     var helperReady = false
     var eventsReady = false
@@ -231,6 +232,7 @@ final class Watcher: NSObject {
             let assertions = try command("/usr/bin/pmset", ["-g", "assertions"])
             guard assertions.status == 0 else { throw GuardFailure("Cannot read sleep blockers / 无法读取睡眠阻止项") }
             status.blockers = SleepBlockers.parse(assertions.output)
+            status.blockerDetails = SleepBlockersCatalog.collect(pmsetOutput: assertions.output)
         } catch { diagnosticErrors.append(String(describing: error)); status.snapshot = nil; status.power = nil }
         failures.diagnostic = diagnosticErrors.isEmpty ? nil : diagnosticErrors.joined(separator: "\n")
         publish()
@@ -397,6 +399,33 @@ final class Watcher: NSObject {
             if port != 0 { IOServiceClose(port) }
             self.classifier.completeManualRequest(token, accepted: result == kIOReturnSuccess)
             DispatchQueue.main.async { completion(result == kIOReturnSuccess ? nil : "macOS rejected sleep request / macOS 拒绝睡眠请求 (\(result))") }
+        }
+    }
+    func quitBlockingApps(_ targets: [BlockingAppIdentity], completion: @escaping (BlockingAppsResult, String?) -> Void) {
+        cancelBlockingAppRequests()
+        let tokenAtRequest = blockingCancellation.token()
+        queue.async {
+            guard self.settings.ready, !self.shuttingDown, !self.coordinator.isQuiescing else {
+                let message = self.settings.issue ?? "Protection is paused for another operation / 保护正在等待另一项操作完成"
+                DispatchQueue.main.async { completion(BlockingAppsResult(error: message), message) }
+                return
+            }
+            guard ConsoleSession.isConsoleOwner else {
+                let message = "This account is not the active console / 此账户不是当前控制台用户"
+                DispatchQueue.main.async { completion(BlockingAppsResult(error: message), message) }
+                return
+            }
+            self.blockingCoordinator.reset(reason: .userActivity)
+            let result = BlockingApps.requestQuitBlockingApps(
+                applications: targets,
+                deadline: ProcessInfo.processInfo.systemUptime + 4,
+                cancelled: { self.blockingCancellation.isCancelled(tokenAtRequest) || !ConsoleSession.isConsoleOwner },
+                allowAccessoryApps: true
+            )
+            self.status.blockerCleanup = result
+            log("Manual blocker quit requested=\(result.requestedCount), quit=\(result.terminatedCount), remaining=\(result.remainingCount), cancelled=\(result.cancelled), timedOut=\(result.timedOut)")
+            self.refresh()
+            DispatchQueue.main.async { completion(result, result.error) }
         }
     }
     func recover(freeze: Bool = false, completion: @escaping (String?) -> Void) {

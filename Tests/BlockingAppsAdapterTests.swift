@@ -359,6 +359,67 @@ private struct BlockingAppsAdapterTests {
         check(!savingManual.canProceedWithSleep && savingManual.remainingCount == 1
               && savingManual.requestedCount == 1 && savingManualHost.mainDispatches == 1,
               "An app that releases its assertion for a save prompt remains unresolved without repeated requests")
+
+        let namedAssertion = BlockingAssertionReader.parse([
+            NSNumber(value: 47769): [[
+                "AssertType": "NoIdleSleepAssertion",
+                "AssertLevel": 255,
+                "AssertName": "Electron",
+                "Process Name": "Claude",
+                "AssertStartWhen": Date(timeIntervalSince1970: 1000)
+            ]]
+        ])
+        check(namedAssertion.count == 1 && namedAssertion[0].name == "Electron"
+              && namedAssertion[0].processName == "Claude" && namedAssertion[0].startedAt == Date(timeIntervalSince1970: 1000),
+              "Structured assertion reader preserves reason, process name and start timestamp")
+
+        let pmsetSample = """
+           pid 356(powerd): [0x000491120001a46a] 09:03:05 PreventUserIdleSystemSleep named: "Powerd - Prevent sleep while display is on"
+           pid 47769(Claude): [0x000491b00001a70d] 09:00:27 NoIdleSleepAssertion named: "Electron"
+           pid 17049(UURemote): [0x0004bcc800019033] 05:56:34 PreventUserIdleSystemSleep named: "UURemote Disable Idle System Sleep"
+           pid 8123(Google Chrome Helper (Renderer)): [0x0001] 00:12:44 PreventUserIdleDisplaySleep named: "Playing video" Details: WebRTC
+        """
+        let parsedLines = pmsetSample.components(separatedBy: .newlines).compactMap(SleepBlockersCatalog.parsePmsetLine)
+        check(parsedLines.count == 4, "Parse all active system and display pmset owner lines")
+        check(parsedLines[0].pid == 356 && parsedLines[0].processName == "powerd" && parsedLines[0].duration == "09:03:05",
+              "Parse daemon pid, name and duration")
+        check(parsedLines[3].processName == "Google Chrome Helper (Renderer)" && parsedLines[3].reason == "Playing video" && parsedLines[3].kind == .display,
+              "Nested parentheses in process names and trailing Details metadata are handled cleanly")
+
+        let claude = BlockingAppIdentity(
+            pid: 47769, uid: 501, bundleID: "com.anthropic.claudefordesktop",
+            launchDate: Date(timeIntervalSince1970: 10), displayName: "Claude",
+            activationRegular: true, executablePath: "/Applications/Claude.app/Contents/MacOS/Claude"
+        )
+        let uuRemote = BlockingAppIdentity(
+            pid: 17049, uid: 501, bundleID: "com.netease.uuremote",
+            launchDate: Date(timeIntervalSince1970: 12), displayName: "网易UU远程",
+            activationRegular: false, executablePath: "/Applications/UURemote.app/Contents/MacOS/UURemote",
+            activationAccessory: true
+        )
+        let catalogHost = FakeBlockingHost()
+        catalogHost.applications = [47769: claude, 17049: uuRemote]
+        catalogHost.assertions = [
+            BlockingSleepAssertion(pid: 47769, kind: .system, type: "NoIdleSleepAssertion", name: "Electron", processName: "Claude"),
+            BlockingSleepAssertion(pid: 17049, kind: .system, type: "PreventUserIdleSystemSleep", name: "UURemote Disable Idle System Sleep", processName: "UURemote")
+        ]
+        // Even if pmset mentions a spoofed or stale user PID (e.g. 99999) not in IOPM, it must never get a quitTarget.
+        let pmsetWithStalePID = pmsetSample + "\n   pid 99999(FakeApp): [0x0009] 00:01:00 PreventUserIdleSystemSleep named: \"Spoof\""
+        let snapshots = SleepBlockersCatalog.collect(host: catalogHost, pmsetOutput: pmsetWithStalePID)
+        check(snapshots.prefix(2).allSatisfy { $0.role == .app && $0.quitTarget != nil },
+              "Verified foreground and menu-bar user apps appear first with quit targets")
+        check(snapshots.contains { $0.pid == 356 && $0.role == .system && $0.quitTarget == nil },
+              "System daemons are classified as system activity without a quit target")
+        check(snapshots.contains { $0.pid == 99999 && $0.quitTarget == nil },
+              "A pmset-only line can never authorize a quit target without typed IOPM confirmation")
+
+        let manualQuitResult = BlockingApps.requestQuitBlockingApps(
+            host: catalogHost, applications: [uuRemote], deadline: 102,
+            cancelled: { false }, allowAccessoryApps: true
+        )
+        check(manualQuitResult.requestedCount == 1 && manualQuitResult.terminatedCount == 1 && catalogHost.requested == [uuRemote],
+              "Manual in-app quit closes an eligible standalone menu-bar app")
+
         print("PASS: blocking-app adapter typed assertions, guarded normal quit and real-outcome simulation — \(checks) checks; no real apps were queried or quit")
     }
 }

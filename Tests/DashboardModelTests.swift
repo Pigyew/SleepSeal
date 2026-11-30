@@ -15,8 +15,9 @@ private struct DashboardModelTests {
         readinessAndVersion()
         powerValidation()
         quitConfirmation()
+        manualBlockerQuits()
         try localization()
-        print("PASS: dashboard model onboarding, readiness, power validation, confirmation and localization — \(checks) checks; no windows or hardware used")
+        print("PASS: dashboard model onboarding, readiness, power validation, confirmation, blocker quits and localization — \(checks) checks; no windows or hardware used")
     }
 
     private static func onboarding() {
@@ -171,6 +172,49 @@ private struct DashboardModelTests {
         check(!model.quitBlockingAppsConfirmation && changes == [true, false], "Unavailable service cannot start a configuration operation")
     }
 
+    private static func manualBlockerQuits() {
+        let model = DashboardModel.mock(page: .diagnostics)
+        check(model.appSleepBlockers.count == 2 && model.otherSleepBlockers.count == 1,
+              "Mock blockers separate user apps from system services")
+        check(model.appSleepBlockers.allSatisfy(\.canQuit) && model.otherSleepBlockers.allSatisfy { !$0.canQuit },
+              "Only verified user apps expose a Quit control")
+
+        var singleTargets: [UISleepBlockerTarget] = []
+        var batchTargets: [[UISleepBlockerTarget]] = []
+        model.onAction = { action in
+            switch action {
+            case .quitBlocker(let target): singleTargets.append(target)
+            case .quitAllBlockers(let targets): batchTargets.append(targets)
+            default: break
+            }
+        }
+        model.quitSleepBlocker(model.otherSleepBlockers[0])
+        check(singleTargets.isEmpty, "System blockers cannot dispatch a quit action")
+
+        let firstApp = model.appSleepBlockers[0]
+        model.quitSleepBlocker(firstApp)
+        check(singleTargets.map(\.pid) == [47769], "Clicking Quit dispatches the exact blocker target")
+
+        model.quitAllSleepBlockers()
+        check(batchTargets.count == 1 && batchTargets[0].map(\.pid) == [47769, 17049],
+              "Quit all apps dispatches only eligible user app targets")
+
+        model.isBusy = true
+        model.quitSleepBlocker(firstApp)
+        model.quitAllSleepBlockers()
+        model.isBusy = false
+        model.settingsReady = false
+        model.quitSleepBlocker(firstApp)
+        model.settingsReady = true
+        model.serviceAvailable = false
+        model.quitSleepBlocker(firstApp)
+        model.serviceAvailable = true
+        model.uninstallCleanupPending = true
+        model.quitSleepBlocker(firstApp)
+        check(singleTargets.count == 1 && batchTargets.count == 1,
+              "Busy, recovery-only, unavailable service and uninstall cleanup states block manual quit dispatch")
+    }
+
     private static func localization() throws {
         check(UILanguage.english.localeIdentifier == "en" && UILanguage.chinese.localeIdentifier == "zh-Hans", "Explicit language preferences resolve independently of the OS")
         check(["en", "zh-Hans"].contains(UILanguage.system.localeIdentifier), "Follow system resolves to a supported language")
@@ -186,7 +230,15 @@ private struct DashboardModelTests {
             check(dictionary.values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }, "Localized values cannot be empty")
             let model = DashboardModel.mock(language: code == "en" ? .english : .chinese)
             let modelKeys = [model.statusKey, model.detailKey, model.lastTriggerKey, model.lastRecoveryKey,
-                             "power.validation", "power.modeLocked", "onboarding.later", "action.enable"]
+                             "power.validation", "power.modeLocked", "onboarding.later", "action.enable",
+                             "diagnostics.blockers.subtitle", "blockers.group.apps", "blockers.group.apps.none",
+                             "blockers.group.system", "blockers.badge.systemSleep", "blockers.badge.displaySleep",
+                             "blockers.role.system", "blockers.role.background", "blockers.managedBySystem",
+                             "blockers.backgroundOnly", "blockers.duration", "blockers.action.quit",
+                             "blockers.action.quitApp", "blockers.action.quitAll", "blockers.action.quitting",
+                             "blockers.raw.title", "feedback.blockerQuit", "feedback.blockersQuitAll",
+                             "feedback.blockerNoLongerActive", "feedback.blockerStillRunning",
+                             "feedback.blockerStillRunning.prompt", "feedback.blockerStillRunning.declined"]
                 + DashboardPage.allCases.map { "page.\($0.rawValue)" }
                 + UITrigger.allCases.map { "trigger.\($0.rawValue)" }
                 + [UIActualState.on, .off, .unknown, .unavailable].map(\.key)
